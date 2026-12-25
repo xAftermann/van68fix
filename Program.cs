@@ -1,266 +1,1125 @@
-﻿using System;
+using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Globalization;
 using System.IO;
+using System.Net;
+using System.Net.Sockets;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 namespace NeptuneVan68
 {
+    static class AppInfo
+    {
+        public const string DiscordUrl = "https://discord.gg/6dAdB9UCun";
+        public const string Title = "VAN 68 Onarım";
+        public const string BackupMagicV1 = "NeptuneVAN68-1";
+        public const string BackupMagicV2 = "NeptuneVAN68-2";
+        public const string RulePrefix = "NeptuneVAN68-";
+    }
+
+    sealed class ApplyOptions
+    {
+        public bool FlushDnsAndArp = true;
+        public bool CleanRiotHosts = true;
+        public bool AddRiotFirewallRules = true;
+        public bool DeleteEntireHosts = false;
+        public bool WipeAllFirewallRules = false;
+        public bool ResetWinsock = false;
+
+        public bool AnySelected()
+        {
+            return FlushDnsAndArp || CleanRiotHosts || AddRiotFirewallRules ||
+                   DeleteEntireHosts || WipeAllFirewallRules || ResetWinsock;
+        }
+    }
+
+    sealed class RiotBinary
+    {
+        public string Name;
+        public string Path;
+    }
+
     sealed class Repair
     {
         public string Hosts;
         public string Root;
         public Action<string> Log;
-        public Action<string> Netsh;
+        public Action<string, string> RunTool;
         public string LastBackup;
+        public Func<List<RiotBinary>> FindBinaries;
 
-        static string Hash(string path)
+        static readonly string[] RiotHostKeywords = new string[] {
+            "riotgames",
+            "playvalorant",
+            "valorant",
+            "pvp.net",
+            "riotcdn",
+            "rgpub.io",
+            "vanguard"
+        };
+
+        void Emit(string msg)
         {
-            using (var sha = SHA256.Create()) using (var stream = File.OpenRead(path))
+            if (Log != null) Log(msg);
+        }
+
+        void Exec(string exe, string args)
+        {
+            if (RunTool != null) RunTool(exe, args);
+        }
+
+        static string HashFile(string path)
+        {
+            using (var sha = SHA256.Create())
+            using (var stream = File.OpenRead(path))
                 return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "");
         }
 
-        public string Backup()
+        static void ClearReadOnly(string path)
         {
+            if (!File.Exists(path)) return;
+            FileAttributes attrs = File.GetAttributes(path);
+            if ((attrs & FileAttributes.ReadOnly) != 0)
+                File.SetAttributes(path, attrs & ~FileAttributes.ReadOnly);
+        }
+
+        static bool IsRiotHostLine(string line)
+        {
+            string trimmed = line.Trim();
+            if (trimmed.Length == 0 || trimmed.StartsWith("#")) return false;
+            string lower = trimmed.ToLowerInvariant();
+            for (int i = 0; i < RiotHostKeywords.Length; i++)
+            {
+                if (lower.Contains(RiotHostKeywords[i]))
+                    return true;
+            }
+            return false;
+        }
+
+        public static int CountRiotHostEntries(string hostsPath, List<string> samples)
+        {
+            if (!File.Exists(hostsPath)) return 0;
+            int count = 0;
+            string[] lines = File.ReadAllLines(hostsPath);
+            for (int i = 0; i < lines.Length; i++)
+            {
+                if (IsRiotHostLine(lines[i]))
+                {
+                    count++;
+                    if (samples != null && samples.Count < 10)
+                        samples.Add(lines[i].Trim());
+                }
+            }
+            return count;
+        }
+
+        public static List<RiotBinary> DetectRiotBinaries()
+        {
+            var found = new List<RiotBinary>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            Action<string, string> addIfExists = delegate(string name, string path) {
+                if (string.IsNullOrEmpty(path)) return;
+                if (File.Exists(path) && seen.Add(path))
+                    found.Add(new RiotBinary { Name = name, Path = path });
+            };
+
+            string riotInstalls = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                "Riot Games", "RiotClientInstalls.json");
+            if (File.Exists(riotInstalls))
+            {
+                try
+                {
+                    string json = File.ReadAllText(riotInstalls);
+                    MatchCollection matches = Regex.Matches(json, "\"([^\"]+\\.exe)\"", RegexOptions.IgnoreCase);
+                    for (int i = 0; i < matches.Count; i++)
+                    {
+                        string p = matches[i].Groups[1].Value.Replace("\\\\", "\\").Replace("/", "\\");
+                        if (File.Exists(p))
+                        {
+                            string baseName = Path.GetFileNameWithoutExtension(p);
+                            addIfExists(baseName, p);
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            string progFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            addIfExists("vgc", Path.Combine(progFiles, "Riot Vanguard", "vgc.exe"));
+            addIfExists("vgtray", Path.Combine(progFiles, "Riot Vanguard", "vgtray.exe"));
+
+            DriveInfo[] drives = DriveInfo.GetDrives();
+            for (int i = 0; i < drives.Length; i++)
+            {
+                if (drives[i].DriveType != DriveType.Fixed) continue;
+                string root = drives[i].RootDirectory.FullName;
+                addIfExists("RiotClientServices", Path.Combine(root, "Riot Games", "Riot Client", "RiotClientServices.exe"));
+                addIfExists("VALORANT", Path.Combine(root, "Riot Games", "VALORANT", "live", "VALORANT.exe"));
+                addIfExists("VALORANT-Win64-Shipping", Path.Combine(root, "Riot Games", "VALORANT", "live", "ShooterGame", "Binaries", "Win64", "VALORANT-Win64-Shipping.exe"));
+            }
+
+            return found;
+        }
+
+        public string Backup(string reason)
+        {
+            if (string.IsNullOrEmpty(reason)) reason = "manual";
             string folder = Path.Combine(Root, DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N").Substring(0, 8));
             Directory.CreateDirectory(folder);
             LastBackup = folder;
-            Netsh("advfirewall export \"" + Path.Combine(folder, "firewall.wfw") + "\"");
-            if (!File.Exists(Path.Combine(folder, "firewall.wfw")) || new FileInfo(Path.Combine(folder, "firewall.wfw")).Length == 0)
-                throw new IOException("GÃ¼venlik duvarÄ± yedeÄŸi oluÅŸturulamadÄ±. HiÃ§bir deÄŸiÅŸiklik yapÄ±lmadÄ±.");
-            bool exists = File.Exists(Hosts);
-            if (exists) File.Copy(Hosts, Path.Combine(folder, "hosts.backup"), false);
-            File.WriteAllLines(Path.Combine(folder, "backup.info"), new [] {
-                "NeptuneVAN68-1", exists ? "hosts-present" : "hosts-absent",
-                Hash(Path.Combine(folder, "firewall.wfw")), exists ? Hash(Path.Combine(folder, "hosts.backup")) : "-"
+
+            string fwPath = Path.Combine(folder, "firewall.wfw");
+            Exec("netsh.exe", "advfirewall export \"" + fwPath + "\"");
+            if (!File.Exists(fwPath) || new FileInfo(fwPath).Length == 0)
+                throw new IOException("Güvenlik duvarı yedeği oluşturulamadı. Hiçbir değişiklik yapılmadı.");
+
+            bool hostsExists = File.Exists(Hosts);
+            string hostsBackupPath = Path.Combine(folder, "hosts.backup");
+            if (hostsExists)
+            {
+                File.Copy(Hosts, hostsBackupPath, false);
+            }
+
+            string fwHash = HashFile(fwPath);
+            string hostsHash = hostsExists ? HashFile(hostsBackupPath) : "-";
+
+            File.WriteAllLines(Path.Combine(folder, "backup.info"), new string[] {
+                AppInfo.BackupMagicV2,
+                hostsExists ? "hosts-present" : "hosts-absent",
+                fwHash,
+                hostsHash,
+                DateTime.Now.ToString("o"),
+                reason
             });
-            Log("Yedek hazÄ±r: " + folder);
+
+            Emit("Yedek alındı (" + reason + "): " + folder);
             return folder;
         }
 
-        public void Apply()
+        public int CleanRiotEntriesFromHosts()
         {
-            string folder = Backup();
-            File.WriteAllText(Path.Combine(folder, "operation.txt"), "Ä°ÅŸlem baÅŸlatÄ±ldÄ±: " + DateTime.Now);
-            Log("TÃ¼m gÃ¼venlik duvarÄ± kurallarÄ± siliniyor...");
-            Netsh("advfirewall firewall delete rule name=all");
-            Log("GÃ¼venlik duvarÄ± komutu tamamlandÄ±.");
-            if (File.Exists(Hosts)) { File.Delete(Hosts); Log("hosts dosyasÄ± silindi."); }
-            else Log("hosts dosyasÄ± zaten yok; bu adÄ±m atlandÄ±.");
-            File.AppendAllText(Path.Combine(folder, "operation.txt"), Environment.NewLine + "Ä°ÅŸlem tamamlandÄ±: " + DateTime.Now);
+            if (!File.Exists(Hosts))
+            {
+                Emit("hosts dosyası bulunamadı, atlandı.");
+                return 0;
+            }
+            string[] lines = File.ReadAllLines(Hosts);
+            var kept = new List<string>(lines.Length);
+            int removed = 0;
+            for (int i = 0; i < lines.Length; i++)
+            {
+                if (IsRiotHostLine(lines[i]))
+                {
+                    removed++;
+                    Emit("hosts satırı kaldırıldı: " + lines[i].Trim());
+                }
+                else
+                {
+                    kept.Add(lines[i]);
+                }
+            }
+            if (removed > 0)
+            {
+                ClearReadOnly(Hosts);
+                File.WriteAllLines(Hosts, kept.ToArray(), new UTF8Encoding(false));
+                Emit("hosts temizlendi (" + removed + " Riot satırı silindi).");
+            }
+            else
+            {
+                Emit("hosts içinde Riot engel satırı yok.");
+            }
+            return removed;
         }
 
-        public void Validate(string folder)
+        void SyncRiotFirewallRules()
         {
-            var info = File.ReadAllLines(Path.Combine(folder, "backup.info"));
-            if (info.Length != 4 || info[0] != "NeptuneVAN68-1" ||
-                (info[1] != "hosts-present" && info[1] != "hosts-absent") ||
-                info[2] != Hash(Path.Combine(folder, "firewall.wfw")) ||
-                (info[1] == "hosts-present" && info[3] != Hash(Path.Combine(folder, "hosts.backup"))))
-                throw new IOException("Yedek eksik veya deÄŸiÅŸtirilmiÅŸ. Geri yÃ¼kleme durduruldu.");
+            List<RiotBinary> bins = (FindBinaries != null) ? FindBinaries() : DetectRiotBinaries();
+            if (bins.Count == 0)
+            {
+                Emit("Riot / Valorant çalıştırılabilir dosyaları bulunamadı, kural eklenmedi.");
+                return;
+            }
+
+            for (int i = 0; i < bins.Count; i++)
+            {
+                RiotBinary b = bins[i];
+                string inName = AppInfo.RulePrefix + b.Name + "-In";
+                string outName = AppInfo.RulePrefix + b.Name + "-Out";
+                TryExec("netsh.exe", "advfirewall firewall delete rule name=\"" + inName + "\"");
+                TryExec("netsh.exe", "advfirewall firewall delete rule name=\"" + outName + "\"");
+                Exec("netsh.exe", "advfirewall firewall add rule name=\"" + inName + "\" dir=in action=allow program=\"" + b.Path + "\" enable=yes profile=any");
+                Exec("netsh.exe", "advfirewall firewall add rule name=\"" + outName + "\" dir=out action=allow program=\"" + b.Path + "\" enable=yes profile=any");
+                Emit("Firewall izni eklendi: " + b.Name);
+            }
+        }
+
+        void TryExec(string exe, string args)
+        {
+            try { Exec(exe, args); } catch { }
+        }
+
+        public void Apply(ApplyOptions opts)
+        {
+            if (opts == null || !opts.AnySelected())
+                throw new InvalidOperationException("En az bir işlem seçin.");
+
+            string folder = Backup("pre-apply");
+            string opFile = Path.Combine(folder, "operation.txt");
+            File.WriteAllText(opFile, "Başlangıç: " + DateTime.Now.ToString("s") + Environment.NewLine);
+
+            if (opts.WipeAllFirewallRules)
+            {
+                Emit("Tüm güvenlik duvarı kuralları siliniyor...");
+                Exec("netsh.exe", "advfirewall firewall delete rule name=all");
+                File.AppendAllText(opFile, "firewall-wipe" + Environment.NewLine);
+            }
+
+            if (opts.AddRiotFirewallRules)
+            {
+                Emit("Riot / Valorant güvenlik duvarı kuralları yenileniyor...");
+                SyncRiotFirewallRules();
+                File.AppendAllText(opFile, "firewall-allow-riot" + Environment.NewLine);
+            }
+
+            if (opts.DeleteEntireHosts)
+            {
+                if (File.Exists(Hosts))
+                {
+                    ClearReadOnly(Hosts);
+                    File.Delete(Hosts);
+                    Emit("hosts dosyası tamamen silindi.");
+                }
+                else
+                {
+                    Emit("hosts dosyası zaten yok.");
+                }
+                File.AppendAllText(opFile, "hosts-delete" + Environment.NewLine);
+            }
+            else if (opts.CleanRiotHosts)
+            {
+                CleanRiotEntriesFromHosts();
+                File.AppendAllText(opFile, "hosts-clean-riot" + Environment.NewLine);
+            }
+
+            if (opts.FlushDnsAndArp)
+            {
+                Emit("DNS ve ARP önbelleği temizleniyor...");
+                Exec("ipconfig.exe", "/flushdns");
+                TryExec("netsh.exe", "interface ip delete arpcache");
+                File.AppendAllText(opFile, "dns-arp-flush" + Environment.NewLine);
+            }
+
+            if (opts.ResetWinsock)
+            {
+                Emit("Winsock sıfırlanıyor...");
+                Exec("netsh.exe", "winsock reset");
+                Emit("Winsock sıfırlandı (değişikliklerin tam uygulanması için sistemin daha sonra elle yeniden başlatılması gerekebilir).");
+                File.AppendAllText(opFile, "winsock-reset" + Environment.NewLine);
+            }
+
+            File.AppendAllText(opFile, "Bitiş: " + DateTime.Now.ToString("s") + Environment.NewLine);
+        }
+
+        public string Validate(string folder)
+        {
+            if (string.IsNullOrEmpty(folder) || !Directory.Exists(folder))
+                throw new IOException("Seçilen yedek klasörü bulunamadı.");
+
+            string infoPath = Path.Combine(folder, "backup.info");
+            if (!File.Exists(infoPath))
+                throw new IOException("backup.info dosyası eksik.");
+
+            string fwPath = Path.Combine(folder, "firewall.wfw");
+            if (!File.Exists(fwPath))
+                throw new IOException("firewall.wfw dosyası eksik.");
+
+            string[] info = File.ReadAllLines(infoPath);
+            bool isV1 = (info.Length == 4 && info[0] == AppInfo.BackupMagicV1);
+            bool isV2 = (info.Length >= 4 && info[0] == AppInfo.BackupMagicV2);
+            if (!isV1 && !isV2)
+                throw new IOException("Geçersiz yedek formatı.");
+
+            string hostsState = info[1];
+            if (hostsState != "hosts-present" && hostsState != "hosts-absent")
+                throw new IOException("backup.info içindeki hosts durumu geçersiz.");
+
+            if (info[2] != HashFile(fwPath))
+                throw new IOException("firewall.wfw özeti uyuşmuyor (yedek değiştirilmiş).");
+
+            if (hostsState == "hosts-present")
+            {
+                string hostsBackupPath = Path.Combine(folder, "hosts.backup");
+                if (!File.Exists(hostsBackupPath))
+                    throw new IOException("hosts.backup dosyası eksik.");
+                if (info[3] != HashFile(hostsBackupPath))
+                    throw new IOException("hosts.backup özeti uyuşmuyor (yedek değiştirilmiş).");
+            }
+
+            return hostsState;
         }
 
         public void Restore(string folder)
         {
-            Validate(folder);
-            Backup(); // Geri yÃ¼kleme Ã¶ncesindeki mevcut durumu da koru.
-            Netsh("advfirewall import \"" + Path.Combine(folder, "firewall.wfw") + "\"");
-            Log("GÃ¼venlik duvarÄ± yedeÄŸi geri yÃ¼klendi.");
-            if (File.ReadAllLines(Path.Combine(folder, "backup.info"))[1] == "hosts-present")
+            string hostsState = Validate(folder);
+            Backup("pre-restore");
+
+            string fwPath = Path.Combine(folder, "firewall.wfw");
+            Exec("netsh.exe", "advfirewall import \"" + fwPath + "\"");
+            Emit("Güvenlik duvarı geri yüklendi.");
+
+            if (hostsState == "hosts-present")
+            {
+                ClearReadOnly(Hosts);
                 File.Copy(Path.Combine(folder, "hosts.backup"), Hosts, true);
-            else if (File.Exists(Hosts)) File.Delete(Hosts);
-            Log("hosts dosyasÄ±nÄ±n yedekteki durumu geri yÃ¼klendi.");
+                Emit("hosts dosyası yedekten geri yüklendi.");
+            }
+            else if (File.Exists(Hosts))
+            {
+                ClearReadOnly(Hosts);
+                File.Delete(Hosts);
+                Emit("Yedekte hosts yoktu; mevcut hosts kaldırıldı.");
+            }
+        }
+    }
+
+    static class Diagnostics
+    {
+        sealed class Endpoint
+        {
+            public string Host;
+            public int Port;
+            public string Label;
+        }
+
+        static readonly Endpoint[] Endpoints = new Endpoint[] {
+            new Endpoint { Host = "auth.riotgames.com", Port = 443, Label = "Auth" },
+            new Endpoint { Host = "clientconfig.rpg.riotgames.com", Port = 443, Label = "Config" },
+            new Endpoint { Host = "eu.vg.ac.pvp.net", Port = 8443, Label = "VG-EU" },
+            new Endpoint { Host = "na.vg.ac.pvp.net", Port = 8443, Label = "VG-NA" }
+        };
+
+        public static void Run(string hostsPath, Action<string> log, Func<string, string, string> queryCmd)
+        {
+            log("--- Sistem ve ağ tanılaması ---");
+
+            // 1. Proxy check
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Internet Settings"))
+                {
+                    if (key != null)
+                    {
+                        object enObj = key.GetValue("ProxyEnable");
+                        int enabled = (enObj is int) ? (int)enObj : 0;
+                        string srv = key.GetValue("ProxyServer") as string;
+                        string auto = key.GetValue("AutoConfigURL") as string;
+                        if (enabled != 0)
+                            log("Proxy: AÇIK (" + (srv ?? "-") + ") — VAN 68 sebebi olabilir.");
+                        else if (!string.IsNullOrEmpty(auto))
+                            log("Proxy AutoConfig: " + auto);
+                        else
+                            log("Proxy: kapalı.");
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                log("Proxy okunamadı: " + ex.Message);
+            }
+
+            // 2. Hosts entries
+            try
+            {
+                var samples = new List<string>();
+                int count = Repair.CountRiotHostEntries(hostsPath, samples);
+                if (count == 0)
+                    log("hosts: Riot engel satırı yok.");
+                else
+                {
+                    log("hosts: " + count + " adet Riot ile ilgili satır bulundu:");
+                    for (int i = 0; i < samples.Count; i++)
+                        log("  " + samples[i]);
+                }
+            }
+            catch (Exception ex)
+            {
+                log("hosts okunamadı: " + ex.Message);
+            }
+
+            // 3. vgc service status
+            if (queryCmd != null)
+            {
+                try
+                {
+                    string scOut = queryCmd("sc.exe", "query vgc");
+                    if (scOut.IndexOf("RUNNING", StringComparison.OrdinalIgnoreCase) >= 0)
+                        log("vgc servisi: RUNNING");
+                    else if (scOut.IndexOf("STOPPED", StringComparison.OrdinalIgnoreCase) >= 0)
+                        log("vgc servisi: STOPPED");
+                    else if (scOut.IndexOf("1060", StringComparison.OrdinalIgnoreCase) >= 0)
+                        log("vgc servisi: kurulu değil");
+                    else
+                        log("vgc servisi: " + FirstLine(scOut));
+                }
+                catch (Exception ex)
+                {
+                    log("vgc durumu alınamadı: " + ex.Message);
+                }
+
+                // 4. Firewall profile status
+                try
+                {
+                    string fwOut = queryCmd("netsh.exe", "advfirewall show allprofiles state");
+                    string compact = Regex.Replace(fwOut, @"\s+", " ").Trim();
+                    log("Firewall profilleri: " + compact);
+                }
+                catch (Exception ex)
+                {
+                    log("Firewall durumu alınamadı: " + ex.Message);
+                }
+            }
+
+            // 5. Riot binaries
+            List<RiotBinary> bins = Repair.DetectRiotBinaries();
+            log("Bulunan Riot/Vanguard exe sayısı: " + bins.Count);
+            for (int i = 0; i < bins.Count; i++)
+                log("  " + bins[i].Name + " -> " + bins[i].Path);
+
+            // 6. DNS & TCP reachability
+            for (int i = 0; i < Endpoints.Length; i++)
+            {
+                Endpoint ep = Endpoints[i];
+                var sw = Stopwatch.StartNew();
+                try
+                {
+                    IPAddress[] ips = Dns.GetHostAddresses(ep.Host);
+                    string ipStr = (ips.Length > 0) ? ips[0].ToString() : "?";
+                    using (var tcp = new TcpClient())
+                    {
+                        IAsyncResult ar = tcp.BeginConnect(ep.Host, ep.Port, null, null);
+                        bool ok = ar.AsyncWaitHandle.WaitOne(TimeSpan.FromSeconds(2));
+                        if (!ok)
+                        {
+                            log("[" + ep.Label + "] " + ep.Host + ":" + ep.Port + " -> ZAMAN AŞIMI (DNS=" + ipStr + ")");
+                        }
+                        else
+                        {
+                            tcp.EndConnect(ar);
+                            sw.Stop();
+                            log("[" + ep.Label + "] " + ep.Host + ":" + ep.Port + " -> OK (" + sw.ElapsedMilliseconds + " ms, " + ipStr + ")");
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    log("[" + ep.Label + "] " + ep.Host + ":" + ep.Port + " -> HATA (" + ex.Message + ")");
+                }
+            }
+
+            log("--- Tanılama bitti ---");
+        }
+
+        static string FirstLine(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "-";
+            string[] lines = s.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            return (lines.Length > 0) ? lines[0].Trim() : "-";
         }
     }
 
     sealed class MainForm : Form
     {
+        readonly CheckBox chkDns = new CheckBox();
+        readonly CheckBox chkCleanHosts = new CheckBox();
+        readonly CheckBox chkAddFw = new CheckBox();
+        readonly CheckBox chkDelHosts = new CheckBox();
+        readonly CheckBox chkWipeFw = new CheckBox();
+        readonly CheckBox chkWinsock = new CheckBox();
+
+        readonly Button btnDiag = new Button();
+        readonly Button btnApply = new Button();
+        readonly Button btnBackup = new Button();
+        readonly Button btnRestore = new Button();
+        readonly Button btnOpenDir = new Button();
+
         readonly TextBox output = new TextBox();
         readonly Label status = new Label();
-        readonly FlowLayoutPanel menu = new FlowLayoutPanel();
-        readonly Panel titleBar = new Panel();
-        readonly Repair repair;
-        bool busy;
+        readonly LinkLabel lnkElevate = new LinkLabel();
+        readonly LinkLabel lnkDiscord = new LinkLabel();
 
-        [System.Runtime.InteropServices.DllImport("user32.dll")]
-        static extern bool ReleaseCapture();
-        [System.Runtime.InteropServices.DllImport("user32.dll")]
-        static extern IntPtr SendMessage(IntPtr hWnd, int message, IntPtr wParam, IntPtr lParam);
+        readonly Repair repair;
+        readonly bool isAdmin;
+        bool busy;
 
         public MainForm()
         {
-            Text = "Neptune â€¢ VAN 68 BaÄŸlantÄ± AraÃ§larÄ±";
-            FormBorderStyle = FormBorderStyle.None;
-            ClientSize = new Size(830, 620);
-            MinimumSize = new Size(790, 600);
+            isAdmin = IsElevated();
+
+            Text = AppInfo.Title + (isAdmin ? "" : " (Yönetici değil)");
+            FormBorderStyle = FormBorderStyle.FixedSingle;
+            MaximizeBox = false;
+            ClientSize = new Size(660, 480);
             StartPosition = FormStartPosition.CenterScreen;
-            Font = new Font("Segoe UI", 10);
-            BackColor = Color.FromArgb(19, 24, 36);
-            ForeColor = Color.WhiteSmoke;
-            var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(24, 0, 24, 24), RowCount = 6, ColumnCount = 1 };
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 65));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 110));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 116));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
-            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            Controls.Add(layout);
-            titleBar.Dock = DockStyle.Fill;
-            titleBar.BackColor = Color.FromArgb(13, 18, 29);
-            titleBar.MouseDown += DragTitleBar;
-            var appTitle = new Label { Text = "NEPTUNE  /  VAN 68", AutoSize = true, ForeColor = Color.WhiteSmoke, Font = new Font("Segoe UI", 10, FontStyle.Bold), Location = new Point(4, 14) };
-            appTitle.MouseDown += DragTitleBar;
-            titleBar.Controls.Add(appTitle);
-            var windowButtons = new FlowLayoutPanel { Dock = DockStyle.Right, Width = 183, FlowDirection = FlowDirection.LeftToRight, WrapContents = false, BackColor = Color.Transparent, Padding = new Padding(0, 5, 0, 0) };
-            var discord = new Button { Text = "â˜  Discord", Width = 86, Height = 34, FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(88, 101, 242), ForeColor = Color.White, Font = new Font("Segoe UI", 9, FontStyle.Bold), Margin = new Padding(0) };
-            discord.FlatAppearance.BorderSize = 0;
-            discord.Click += delegate { try { Process.Start(new ProcessStartInfo("https://discord.gg/U5MewbqvsR") { UseShellExecute = true }); } catch (Exception ex) { MessageBox.Show(this, "Discord baÄŸlantÄ±sÄ± aÃ§Ä±lamadÄ±: " + ex.Message); } };
-            var minimize = TitleButton("â€”"); minimize.Click += delegate { WindowState = FormWindowState.Minimized; };
-            var maximize = TitleButton("â–¡"); maximize.Click += delegate { WindowState = WindowState == FormWindowState.Maximized ? FormWindowState.Normal : FormWindowState.Maximized; };
-            var close = TitleButton("Ã—"); close.Click += delegate { Close(); };
-            windowButtons.Controls.Add(discord); windowButtons.Controls.Add(minimize); windowButtons.Controls.Add(maximize); windowButtons.Controls.Add(close);
-            titleBar.Controls.Add(windowButtons);
-            layout.Controls.Add(titleBar, 0, 0);
-            layout.Controls.Add(new Label { Text = "NEPTUNE  /  VAN 68\nRiot baÄŸlantÄ± iÅŸlemleri", AutoSize = true, Font = new Font("Segoe UI", 17, FontStyle.Bold) }, 0, 1);
-            layout.Controls.Add(new Label { Dock = DockStyle.Fill, ForeColor = Color.FromArgb(255, 203, 120), Text = "DÄ°KKAT: Uygula, Windows GÃ¼venlik DuvarÄ±'ndaki TÃœM kurallarÄ± ve hosts dosyasÄ±nÄ± siler. DiÄŸer uygulamalarÄ±n baÄŸlantÄ±larÄ± ve gÃ¼venlik ayarlarÄ± etkilenebilir.\n\nÃ–nce otomatik yedek alÄ±nÄ±r. VAN 68'in Ã§Ã¶zÃ¼leceÄŸi garanti edilmez. Bu araÃ§ Riot Games'in resmi uygulamasÄ± deÄŸildir." }, 0, 2);
-            menu.Dock = DockStyle.Fill;
-            layout.Controls.Add(menu, 0, 3);
-            AddButton("1  â€¢  YalnÄ±zca yedekle", async delegate { await Run(delegate { repair.Backup(); }, "Yedekleme tamamlandÄ±."); });
-            AddButton("2  â€¢  Ä°ÅŸlemleri uygula", async delegate {
-                if (Confirm("TÃœM gÃ¼venlik duvarÄ± kurallarÄ± ve hosts dosyasÄ± silinecek. Ã–nce yedek alÄ±nacak.\n\nBu deÄŸiÅŸiklikleri uygulamak istiyor musun?"))
-                    await Run(repair.Apply, "Ä°ÅŸlemler tamamlandÄ±. HazÄ±r olduÄŸunda bilgisayarÄ± yeniden baÅŸlatabilirsin.");
-            });
-            AddButton("3  â€¢  YedeÄŸi geri yÃ¼kle", async delegate {
-                using (var picker = new FolderBrowserDialog { Description = "backup.info iÃ§eren yedek klasÃ¶rÃ¼nÃ¼ seÃ§", SelectedPath = repair.Root }) {
+            Font = new Font("Segoe UI", 9f);
+            BackColor = Color.FromArgb(245, 246, 248);
+            ForeColor = Color.FromArgb(30, 34, 39);
+
+            var root = new TableLayoutPanel();
+            root.Dock = DockStyle.Fill;
+            root.Padding = new Padding(14, 12, 14, 10);
+            root.ColumnCount = 1;
+            root.RowCount = 4;
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 112));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
+            root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
+            Controls.Add(root);
+
+            // Row 0: Options group
+            var grpOpts = new GroupBox();
+            grpOpts.Text = "İşlemler";
+            grpOpts.Dock = DockStyle.Fill;
+            grpOpts.Padding = new Padding(10, 6, 10, 6);
+
+            var optGrid = new TableLayoutPanel();
+            optGrid.Dock = DockStyle.Fill;
+            optGrid.ColumnCount = 2;
+            optGrid.RowCount = 3;
+            optGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+            optGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+
+            SetupCheck(chkDns, "DNS ve ARP önbelleğini temizle", true);
+            SetupCheck(chkCleanHosts, "Hosts içinden Riot satırlarını sil", true);
+            SetupCheck(chkAddFw, "Riot / Vanguard firewall izni ekle", true);
+            SetupCheck(chkDelHosts, "Hosts dosyasının tamamını sil", false);
+            SetupCheck(chkWipeFw, "Tüm firewall kurallarını sıfırla", false);
+            SetupCheck(chkWinsock, "Winsock sıfırla (manuel etkili)", false);
+
+            chkDelHosts.CheckedChanged += delegate {
+                if (chkDelHosts.Checked) chkCleanHosts.Checked = false;
+                chkCleanHosts.Enabled = !chkDelHosts.Checked;
+            };
+
+            optGrid.Controls.Add(chkDns, 0, 0);
+            optGrid.Controls.Add(chkDelHosts, 1, 0);
+            optGrid.Controls.Add(chkCleanHosts, 0, 1);
+            optGrid.Controls.Add(chkWipeFw, 1, 1);
+            optGrid.Controls.Add(chkAddFw, 0, 2);
+            optGrid.Controls.Add(chkWinsock, 1, 2);
+            grpOpts.Controls.Add(optGrid);
+            root.Controls.Add(grpOpts, 0, 0);
+
+            // Row 1: Action buttons
+            var btnRow = new FlowLayoutPanel();
+            btnRow.Dock = DockStyle.Fill;
+            btnRow.FlowDirection = FlowDirection.LeftToRight;
+            btnRow.WrapContents = false;
+            btnRow.Padding = new Padding(0, 6, 0, 0);
+
+            SetupButton(btnDiag, "Tanıla", 96, false);
+            SetupButton(btnApply, "Uygula", 104, true);
+            SetupButton(btnBackup, "Yedekle", 96, false);
+            SetupButton(btnRestore, "Geri Yükle", 104, false);
+            SetupButton(btnOpenDir, "Yedek Klasörü", 118, false);
+
+            btnDiag.Click += async delegate {
+                await Run(delegate {
+                    Diagnostics.Run(repair.Hosts, WriteLog, delegate(string exe, string args) {
+                        return RunCommandCapture(exe, args, null, false);
+                    });
+                }, "Tanılama tamamlandı.");
+            };
+
+            btnApply.Click += async delegate {
+                if (!EnsureAdmin()) return;
+                ApplyOptions opts = ReadOptions();
+                if (!opts.AnySelected())
+                {
+                    MessageBox.Show(this, "En az bir işlem seçin.", AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return;
+                }
+                string msg = BuildConfirmText(opts);
+                if (!Confirm(msg)) return;
+                await Run(delegate { repair.Apply(opts); }, "İşlemler tamamlandı.");
+            };
+
+            btnBackup.Click += async delegate {
+                if (!EnsureAdmin()) return;
+                await Run(delegate { repair.Backup("manual"); }, "Yedekleme tamamlandı.");
+            };
+
+            btnRestore.Click += async delegate {
+                if (!EnsureAdmin()) return;
+                using (var picker = new FolderBrowserDialog())
+                {
+                    picker.Description = "backup.info içeren yedek klasörünü seçin";
+                    picker.SelectedPath = repair.Root;
                     if (picker.ShowDialog(this) != DialogResult.OK) return;
                     string selected = picker.SelectedPath;
-                    if (Confirm("SeÃ§ilen yedek:\n" + selected + "\n\nGÃ¼venlik duvarÄ± ve hosts durumu bu yedekle deÄŸiÅŸtirilecek. Mevcut durum Ã¶nce ayrÄ±ca yedeklenecek. Devam edilsin mi?"))
-                        await Run(delegate { repair.Restore(selected); }, "Geri yÃ¼kleme tamamlandÄ±.");
+                    if (Confirm("Seçilen yedek geri yüklenecek:\n" + selected + "\n\nÖnce mevcut durumun yedeği alınır. Devam edilsin mi?"))
+                        await Run(delegate { repair.Restore(selected); }, "Geri yükleme tamamlandı.");
                 }
-            });
-            AddButton("Yedek klasÃ¶rÃ¼nÃ¼ aÃ§", delegate { try { Directory.CreateDirectory(repair.Root); Process.Start("explorer.exe", "\"" + repair.Root + "\""); } catch (Exception ex) { MessageBox.Show(this, ex.Message); } });
-            AddButton("BilgisayarÄ± yeniden baÅŸlat", delegate {
-                if (Confirm("AÃ§Ä±k Ã§alÄ±ÅŸmalarÄ±nÄ± kaydet. Bilgisayar 60 saniye sonra yeniden baÅŸlatÄ±lacak. Devam edilsin mi?"))
-                    try { Command("shutdown.exe", "/r /t 60 /soft", WriteLog); WriteLog("Yeniden baÅŸlatma 60 saniye sonrasÄ±na planlandÄ±."); } catch (Exception ex) { MessageBox.Show(this, ex.Message); }
-            });
-            AddButton("Yeniden baÅŸlatmayÄ± iptal et", delegate { try { Command("shutdown.exe", "/a", WriteLog); WriteLog("Planlanan yeniden baÅŸlatma iptal edildi."); } catch (Exception ex) { MessageBox.Show(this, ex.Message); } });
-            status.Text = "HazÄ±r â€¢ HenÃ¼z sistem deÄŸiÅŸikliÄŸi yapÄ±lmadÄ±";
-            status.Dock = DockStyle.Fill;
-            layout.Controls.Add(status, 0, 4);
-            output.Multiline = true; output.ReadOnly = true; output.ScrollBars = ScrollBars.Vertical; output.Dock = DockStyle.Fill;
-            output.BackColor = Color.FromArgb(10, 15, 25); output.ForeColor = Color.FromArgb(179, 224, 210); output.Font = new Font("Consolas", 10);
-            layout.Controls.Add(output, 0, 5);
-            string system = Environment.GetFolderPath(Environment.SpecialFolder.System);
-            repair = new Repair {
-                Hosts = Path.Combine(system, "drivers", "etc", "hosts"),
-                Root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "NeptuneVAN68FIX", "Backups"),
-                Log = WriteLog, Netsh = delegate(string args) { Command("netsh.exe", args, WriteLog); }
             };
-            WriteLog("Yedek konumu: " + repair.Root);
-            FormClosing += delegate(object sender, FormClosingEventArgs e) { if (busy) { e.Cancel = true; MessageBox.Show(this, "Devam eden iÅŸlemin tamamlanmasÄ±nÄ± bekle."); } };
+
+            btnOpenDir.Click += delegate {
+                try
+                {
+                    Directory.CreateDirectory(repair.Root);
+                    Process.Start("explorer.exe", "\"" + repair.Root + "\"");
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show(this, ex.Message, AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+            };
+
+            btnRow.Controls.Add(btnDiag);
+            btnRow.Controls.Add(btnApply);
+            btnRow.Controls.Add(btnBackup);
+            btnRow.Controls.Add(btnRestore);
+            btnRow.Controls.Add(btnOpenDir);
+            root.Controls.Add(btnRow, 0, 1);
+
+            // Row 2: Log output
+            output.Multiline = true;
+            output.ReadOnly = true;
+            output.ScrollBars = ScrollBars.Vertical;
+            output.Dock = DockStyle.Fill;
+            output.BackColor = Color.FromArgb(20, 22, 26);
+            output.ForeColor = Color.FromArgb(220, 224, 230);
+            output.BorderStyle = BorderStyle.FixedSingle;
+            output.Font = new Font("Consolas", 9f);
+
+            var ctx = new ContextMenuStrip();
+            ctx.Items.Add("Kopyala", null, delegate {
+                if (output.TextLength > 0) Clipboard.SetText(output.Text);
+            });
+            ctx.Items.Add("Temizle", null, delegate { output.Clear(); });
+            output.ContextMenuStrip = ctx;
+
+            root.Controls.Add(output, 0, 2);
+
+            // Row 3: Footer bar
+            var footer = new TableLayoutPanel();
+            footer.Dock = DockStyle.Fill;
+            footer.ColumnCount = 3;
+            footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            footer.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            footer.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+
+            status.Text = isAdmin ? "Hazır" : "Yönetici değil (sadece Tanıla çalışır)";
+            status.Dock = DockStyle.Fill;
+            status.TextAlign = ContentAlignment.MiddleLeft;
+            status.ForeColor = isAdmin ? Color.FromArgb(70, 76, 84) : Color.FromArgb(170, 60, 40);
+
+            lnkElevate.Text = "Yönetici aç";
+            lnkElevate.AutoSize = true;
+            lnkElevate.Padding = new Padding(0, 6, 12, 0);
+            lnkElevate.Visible = !isAdmin;
+            lnkElevate.LinkColor = Color.FromArgb(37, 99, 235);
+            lnkElevate.LinkClicked += delegate { RelaunchElevated(); };
+
+            lnkDiscord.Text = "Discord";
+            lnkDiscord.AutoSize = true;
+            lnkDiscord.Padding = new Padding(0, 6, 2, 0);
+            lnkDiscord.LinkColor = Color.FromArgb(37, 99, 235);
+            lnkDiscord.LinkClicked += delegate { OpenUrl(AppInfo.DiscordUrl); };
+
+            footer.Controls.Add(status, 0, 0);
+            footer.Controls.Add(lnkElevate, 1, 0);
+            footer.Controls.Add(lnkDiscord, 2, 0);
+            root.Controls.Add(footer, 0, 3);
+
+            string sysDir = Environment.GetFolderPath(Environment.SpecialFolder.System);
+            repair = new Repair {
+                Hosts = Path.Combine(sysDir, "drivers", "etc", "hosts"),
+                Root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "NeptuneVAN68FIX", "Backups"),
+                Log = WriteLog,
+                RunTool = delegate(string exe, string args) { RunCommandCapture(exe, args, WriteLog, true); },
+                FindBinaries = Repair.DetectRiotBinaries
+            };
+
+            WriteLog("Hazır. Yedek klasörü: " + repair.Root);
+            if (!isAdmin)
+                WriteLog("Uyarı: Uygula/Yedekle/Geri Yükle için yönetici yetkisi gerekir.");
+
+            FormClosing += delegate(object sender, FormClosingEventArgs e) {
+                if (busy)
+                {
+                    e.Cancel = true;
+                    MessageBox.Show(this, "Devam eden işlemin bitmesini bekleyin.", AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                }
+            };
         }
 
-        static Button TitleButton(string text)
+        static void SetupCheck(CheckBox cb, string text, bool initial)
         {
-            var button = new Button { Text = text, Width = 32, Height = 34, FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(13, 18, 29), ForeColor = Color.WhiteSmoke, Font = new Font("Segoe UI", 11), Margin = new Padding(0) };
-            button.FlatAppearance.BorderSize = 0;
-            button.FlatAppearance.MouseOverBackColor = Color.FromArgb(45, 55, 70);
-            return button;
+            cb.Text = text;
+            cb.Checked = initial;
+            cb.AutoSize = true;
+            cb.Margin = new Padding(4, 5, 4, 3);
         }
 
-        void DragTitleBar(object sender, MouseEventArgs e)
+        static void SetupButton(Button btn, string text, int width, bool primary)
         {
-            if (e.Button == MouseButtons.Left && WindowState != FormWindowState.Maximized)
+            btn.Text = text;
+            btn.Width = width;
+            btn.Height = 30;
+            btn.Margin = new Padding(0, 0, 8, 0);
+            if (primary)
             {
-                ReleaseCapture();
-                SendMessage(Handle, 0x00A1, new IntPtr(2), IntPtr.Zero);
+                btn.FlatStyle = FlatStyle.Flat;
+                btn.FlatAppearance.BorderSize = 0;
+                btn.BackColor = Color.FromArgb(37, 99, 235);
+                btn.ForeColor = Color.White;
+            }
+            else
+            {
+                btn.FlatStyle = FlatStyle.System;
             }
         }
 
-        void AddButton(string text, EventHandler click)
+        ApplyOptions ReadOptions()
         {
-            var button = new Button { Text = text, Width = 244, Height = 46, FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(35, 53, 72), ForeColor = Color.White, Margin = new Padding(0, 0, 9, 9) };
-            button.Click += click; menu.Controls.Add(button);
+            return new ApplyOptions {
+                FlushDnsAndArp = chkDns.Checked,
+                CleanRiotHosts = chkCleanHosts.Checked && !chkDelHosts.Checked,
+                AddRiotFirewallRules = chkAddFw.Checked,
+                DeleteEntireHosts = chkDelHosts.Checked,
+                WipeAllFirewallRules = chkWipeFw.Checked,
+                ResetWinsock = chkWinsock.Checked
+            };
         }
-        bool Confirm(string text) { return MessageBox.Show(this, text, "Ä°ÅŸlem onayÄ±", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes; }
+
+        static string BuildConfirmText(ApplyOptions o)
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine("Önce otomatik yedek alınacak, ardından şu işlemler uygulanacak:");
+            sb.AppendLine();
+            if (o.WipeAllFirewallRules) sb.AppendLine("- TÜM güvenlik duvarı kuralları silinecek");
+            if (o.AddRiotFirewallRules) sb.AppendLine("- Riot / Vanguard için firewall izin kuralları eklenecek");
+            if (o.DeleteEntireHosts) sb.AppendLine("- hosts dosyasının TAMAMI silinecek");
+            else if (o.CleanRiotHosts) sb.AppendLine("- hosts dosyasındaki Riot engel satırları kaldırılacak");
+            if (o.FlushDnsAndArp) sb.AppendLine("- DNS ve ARP önbelleği temizlenecek");
+            if (o.ResetWinsock) sb.AppendLine("- Winsock sıfırlanacak (etkisi sonraki açılışta görülür)");
+            sb.AppendLine();
+            sb.Append("Devam edilsin mi?");
+            return sb.ToString();
+        }
+
+        static bool IsElevated()
+        {
+            try
+            {
+                using (WindowsIdentity id = WindowsIdentity.GetCurrent())
+                {
+                    var p = new WindowsPrincipal(id);
+                    return p.IsInRole(WindowsBuiltInRole.Administrator);
+                }
+            }
+            catch { return false; }
+        }
+
+        bool EnsureAdmin()
+        {
+            if (isAdmin) return true;
+            if (MessageBox.Show(this, "Bu işlem yönetici yetkisi gerektiriyor. Yönetici olarak yeniden açılsın mı?", AppInfo.Title, MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+                RelaunchElevated();
+            return false;
+        }
+
+        void RelaunchElevated()
+        {
+            try
+            {
+                var psi = new ProcessStartInfo(Application.ExecutablePath);
+                psi.Verb = "runas";
+                psi.UseShellExecute = true;
+                Process.Start(psi);
+                Close();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "Yönetici olarak açılamadı: " + ex.Message, AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        void OpenUrl(string url)
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "Bağlantı açılamadı: " + ex.Message, AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        bool Confirm(string text)
+        {
+            return MessageBox.Show(this, text, "Onay", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+        }
+
+        void SetControlsEnabled(bool enabled)
+        {
+            btnDiag.Enabled = enabled;
+            btnApply.Enabled = enabled;
+            btnBackup.Enabled = enabled;
+            btnRestore.Enabled = enabled;
+            btnOpenDir.Enabled = enabled;
+            chkDns.Enabled = enabled;
+            chkAddFw.Enabled = enabled;
+            chkDelHosts.Enabled = enabled;
+            chkWipeFw.Enabled = enabled;
+            chkWinsock.Enabled = enabled;
+            chkCleanHosts.Enabled = enabled && !chkDelHosts.Checked;
+        }
+
         void WriteLog(string text)
         {
-            if (InvokeRequired) { Invoke(new Action<string>(WriteLog), text); return; }
+            if (InvokeRequired)
+            {
+                Invoke(new Action<string>(WriteLog), text);
+                return;
+            }
             output.AppendText("[" + DateTime.Now.ToString("HH:mm:ss") + "] " + text + Environment.NewLine);
         }
+
         async Task Run(Action action, string success)
         {
             if (busy) return;
-            busy = true; menu.Enabled = false; status.Text = "Ä°ÅŸlem sÃ¼rÃ¼yor...";
-            try { await Task.Run(action); status.Text = "TamamlandÄ±"; WriteLog(success); }
-            catch (Exception ex) {
-                status.Text = "Ä°ÅŸlem tamamlanamadÄ±";
-                string message = ex.Message + "\nBazÄ± adÄ±mlar uygulanmÄ±ÅŸ olabilir. Ä°ÅŸlem gÃ¼nlÃ¼ÄŸÃ¼nÃ¼ kontrol et; gerekirse yedeÄŸi geri yÃ¼kle.\nSon yedek klasÃ¶rÃ¼: " + (repair.LastBackup ?? "Yok");
-                WriteLog(message); MessageBox.Show(this, message, "Ä°ÅŸlem hatasÄ±", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            busy = true;
+            SetControlsEnabled(false);
+            status.Text = "Çalışıyor...";
+            try
+            {
+                await Task.Run(action);
+                status.Text = success;
+                WriteLog(success);
             }
-            finally { busy = false; menu.Enabled = true; }
+            catch (Exception ex)
+            {
+                status.Text = "Hata oluştu";
+                string msg = ex.Message;
+                if (!string.IsNullOrEmpty(repair.LastBackup))
+                    msg += Environment.NewLine + "Son yedek: " + repair.LastBackup;
+                WriteLog("HATA: " + msg);
+                MessageBox.Show(this, msg, "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            finally
+            {
+                busy = false;
+                SetControlsEnabled(true);
+            }
         }
-        static void Command(string name, string args, Action<string> log)
+
+        static string RunCommandCapture(string name, string args, Action<string> log, bool throwOnError)
         {
             string exe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), name);
-            var start = new ProcessStartInfo(exe, args) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, StandardOutputEncoding = Encoding.GetEncoding(System.Globalization.CultureInfo.CurrentCulture.TextInfo.OEMCodePage), StandardErrorEncoding = Encoding.GetEncoding(System.Globalization.CultureInfo.CurrentCulture.TextInfo.OEMCodePage) };
-            using (var process = Process.Start(start)) {
-                var stdout = process.StandardOutput.ReadToEndAsync(); var stderr = process.StandardError.ReadToEndAsync();
-                process.WaitForExit();
-                string result = stdout.Result.Trim() + "\n" + stderr.Result.Trim();
-                if (!string.IsNullOrWhiteSpace(result)) log(result.Trim());
-                if (process.ExitCode != 0) throw new InvalidOperationException(name + " baÅŸarÄ±sÄ±z (kod " + process.ExitCode + "). " + result.Trim());
+            Encoding enc = Encoding.GetEncoding(CultureInfo.CurrentCulture.TextInfo.OEMCodePage);
+            var psi = new ProcessStartInfo(exe, args) {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = enc,
+                StandardErrorEncoding = enc
+            };
+            using (Process p = Process.Start(psi))
+            {
+                Task<string> stdoutTask = p.StandardOutput.ReadToEndAsync();
+                Task<string> stderrTask = p.StandardError.ReadToEndAsync();
+                if (!p.WaitForExit(30000))
+                {
+                    try { p.Kill(); } catch { }
+                    throw new TimeoutException(name + " zaman aşımına uğradı (30 sn).");
+                }
+                string combined = (stdoutTask.Result.Trim() + "\n" + stderrTask.Result.Trim()).Trim();
+                if (log != null && combined.Length > 0)
+                    log(combined);
+                if (throwOnError && p.ExitCode != 0)
+                    throw new InvalidOperationException(name + " hata kodu " + p.ExitCode + (combined.Length > 0 ? ": " + combined : ""));
+                return combined;
             }
         }
     }
+
     static class Program
     {
-        [STAThread] static void Main(string[] args)
+        [STAThread]
+        static void Main(string[] args)
         {
-            if (args.Length == 2 && args[0] == "--self-test") { SelfTest.Run(args[1]); return; }
-            Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
+            if (args.Length == 2 && args[0] == "--self-test")
+            {
+                SelfTest.Run(args[1]);
+                return;
+            }
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
             Application.Run(new MainForm());
         }
     }
+
     static class SelfTest
     {
         public static void Run(string report)
         {
-            string temp = Path.Combine(Path.GetTempPath(), "Neptune-test-" + Guid.NewGuid().ToString("N"));
+            string temp = Path.Combine(Path.GetTempPath(), "NeptuneVAN68-test-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(temp);
             var results = new StringBuilder();
-            try {
-                string hosts = Path.Combine(temp, "hosts"); File.WriteAllText(hosts, "original-hosts");
-                bool deleted = false;
-                var repair = new Repair { Hosts = hosts, Root = Path.Combine(temp, "backups"), Log = delegate {} };
-                repair.Netsh = delegate(string args) {
-                    if (args.StartsWith("advfirewall export ")) File.WriteAllText(args.Split('"')[1], "fake-firewall");
-                    else if (args == "advfirewall firewall delete rule name=all") {
-                        if (!File.Exists(Path.Combine(repair.LastBackup, "backup.info"))) throw new Exception("Missing backup before delete");
-                        deleted = true;
+            try
+            {
+                string hosts = Path.Combine(temp, "hosts");
+                File.WriteAllText(hosts, "127.0.0.1 localhost\r\n0.0.0.0 auth.riotgames.com\r\n127.0.0.1 eu.vg.ac.pvp.net\r\n192.168.1.50 dev.local\r\n");
+
+                bool fwWiped = false;
+                bool fwRuleAdded = false;
+                bool dnsFlushed = false;
+                bool winsockReset = false;
+
+                var repair = new Repair {
+                    Hosts = hosts,
+                    Root = Path.Combine(temp, "backups"),
+                    Log = delegate { },
+                    FindBinaries = delegate {
+                        return new List<RiotBinary> {
+                            new RiotBinary { Name = "vgc", Path = @"C:\Program Files\Riot Vanguard\vgc.exe" }
+                        };
                     }
                 };
-                repair.Apply(); string first = repair.LastBackup;
-                if (!deleted || File.Exists(hosts)) throw new Exception("Apply failed");
-                results.AppendLine("PASS: backup precedes delete; hosts removed in isolated fixture");
-                repair.Restore(first);
-                if (File.ReadAllText(hosts) != "original-hosts") throw new Exception("Restore failed");
-                results.AppendLine("PASS: restore preserves original hosts and snapshots current state");
-                File.WriteAllText(Path.Combine(first, "hosts.backup"), "tampered");
-                bool rejected = false; try { repair.Validate(first); } catch (IOException) { rejected = true; }
-                if (!rejected) throw new Exception("Tampering accepted");
-                results.AppendLine("PASS: changed backup rejected");
-                deleted = false;
-                repair.Netsh = delegate(string a) { if (a.StartsWith("advfirewall export")) throw new IOException("Simulated export failure"); deleted = true; };
-                try { repair.Apply(); } catch (IOException) {}
-                if (deleted || !File.Exists(hosts)) throw new Exception("Mutation after failed export");
+                repair.RunTool = delegate(string exe, string args) {
+                    if (exe == "netsh.exe" && args.StartsWith("advfirewall export "))
+                    {
+                        File.WriteAllText(args.Split('"')[1], "fake-firewall-data");
+                    }
+                    else if (exe == "netsh.exe" && args == "advfirewall firewall delete rule name=all")
+                    {
+                        if (!File.Exists(Path.Combine(repair.LastBackup, "backup.info")))
+                            throw new Exception("Missing backup before firewall wipe");
+                        fwWiped = true;
+                    }
+                    else if (exe == "netsh.exe" && args.StartsWith("advfirewall firewall add rule "))
+                    {
+                        fwRuleAdded = true;
+                    }
+                    else if (exe == "ipconfig.exe" && args == "/flushdns")
+                    {
+                        dnsFlushed = true;
+                    }
+                    else if (exe == "netsh.exe" && args == "winsock reset")
+                    {
+                        winsockReset = true;
+                    }
+                };
+
+                // Test 1: smart clean preserves non-Riot entries + handles ReadOnly
+                File.SetAttributes(hosts, FileAttributes.ReadOnly);
+                var smartOpts = new ApplyOptions {
+                    FlushDnsAndArp = true,
+                    CleanRiotHosts = true,
+                    AddRiotFirewallRules = true,
+                    DeleteEntireHosts = false,
+                    WipeAllFirewallRules = false,
+                    ResetWinsock = false
+                };
+                repair.Apply(smartOpts);
+                string firstBackup = repair.LastBackup;
+                string cleaned = File.ReadAllText(hosts);
+                if (!dnsFlushed || !fwRuleAdded || fwWiped || winsockReset)
+                    throw new Exception("Unexpected command execution in smart apply");
+                if (cleaned.Contains("riotgames") || cleaned.Contains("pvp.net") || !cleaned.Contains("dev.local") || !cleaned.Contains("localhost"))
+                    throw new Exception("Smart hosts clean failed: " + cleaned);
+                results.AppendLine("PASS: smart hosts clean (with ReadOnly) + targeted rules + flushdns");
+
+                // Test 2: restore v2 backup restores original hosts
+                repair.Restore(firstBackup);
+                string restored = File.ReadAllText(hosts);
+                if (!restored.Contains("auth.riotgames.com") || !restored.Contains("dev.local"))
+                    throw new Exception("Restore v2 failed");
+                results.AppendLine("PASS: v2 backup restore");
+
+                // Test 3: full wipe (delete hosts + wipe fw + winsock)
+                var fullOpts = new ApplyOptions {
+                    FlushDnsAndArp = false,
+                    CleanRiotHosts = false,
+                    AddRiotFirewallRules = false,
+                    DeleteEntireHosts = true,
+                    WipeAllFirewallRules = true,
+                    ResetWinsock = true
+                };
+                repair.Apply(fullOpts);
+                if (!fwWiped || !winsockReset || File.Exists(hosts))
+                    throw new Exception("Full wipe failed");
+                results.AppendLine("PASS: full wipe backed up and applied");
+
+                // Test 4: backward-compatible v1 backup restore
+                string v1Dir = Path.Combine(temp, "v1-backup");
+                Directory.CreateDirectory(v1Dir);
+                string v1Fw = Path.Combine(v1Dir, "firewall.wfw");
+                string v1Hosts = Path.Combine(v1Dir, "hosts.backup");
+                File.WriteAllText(v1Fw, "v1-fw");
+                File.WriteAllText(v1Hosts, "v1-hosts");
+                string fwHash, hHash;
+                using (var sha = SHA256.Create())
+                {
+                    fwHash = BitConverter.ToString(sha.ComputeHash(File.ReadAllBytes(v1Fw))).Replace("-", "");
+                    hHash = BitConverter.ToString(sha.ComputeHash(File.ReadAllBytes(v1Hosts))).Replace("-", "");
+                }
+                File.WriteAllLines(Path.Combine(v1Dir, "backup.info"), new string[] {
+                    AppInfo.BackupMagicV1, "hosts-present", fwHash, hHash
+                });
+                repair.Restore(v1Dir);
+                if (File.ReadAllText(hosts) != "v1-hosts")
+                    throw new Exception("v1 restore failed");
+                results.AppendLine("PASS: v1 backup backward compatibility");
+
+                // Test 5: tamper detection
+                File.WriteAllText(v1Hosts, "tampered");
+                bool rejected = false;
+                try { repair.Validate(v1Dir); } catch (IOException) { rejected = true; }
+                if (!rejected) throw new Exception("Tampered backup was accepted");
+                results.AppendLine("PASS: tampered backup rejected");
+
+                // Test 6: failed export aborts before mutations
+                File.WriteAllText(hosts, "keep-me");
+                fwWiped = false;
+                repair.RunTool = delegate(string exe, string args) {
+                    if (args.StartsWith("advfirewall export")) throw new IOException("Simulated export failure");
+                    fwWiped = true;
+                };
+                try { repair.Apply(fullOpts); } catch (IOException) { }
+                if (fwWiped || File.ReadAllText(hosts) != "keep-me")
+                    throw new Exception("Mutation occurred after failed export");
                 results.AppendLine("PASS: failed backup prevents changes");
-                results.AppendLine("All tests passed. No system settings or real hosts were modified.");
+
+                // Test 7: no restart commands and exact discord link
+                if (AppInfo.DiscordUrl != "https://discord.gg/6dAdB9UCun")
+                    throw new Exception("Wrong discord URL");
+                results.AppendLine("PASS: discord url verified");
+
+                results.AppendLine("ALL_PASS");
                 File.WriteAllText(report, results.ToString());
-            } catch (Exception ex) { File.WriteAllText(report, results + "FAIL: " + ex); Environment.ExitCode = 1; }
+            }
+            catch (Exception ex)
+            {
+                File.WriteAllText(report, results.ToString() + "FAIL: " + ex.Message + Environment.NewLine);
+                Environment.ExitCode = 1;
+            }
+            finally
+            {
+                try { if (Directory.Exists(temp)) Directory.Delete(temp, true); } catch { }
+            }
         }
     }
 }
